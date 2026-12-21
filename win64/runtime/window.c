@@ -2886,6 +2886,15 @@ static void *input_script(void *arg) {
     free(script);
     return NULL;
 }
+// the first scripted input: the game is told it is the active app and its window has focus, as a click on it
+// would (cocoa.c app_activated and on_focus), so it takes keys and the mouse while another app is in front
+void rt_cursor_app_active(int active);
+static void script_activate(uint64_t hwnd) {
+    win_from_cocoa(0, 0x1C /* WM_ACTIVATEAPP */, 1, 0);
+    rt_cursor_app_active(1);
+    win_from_cocoa(hwnd, 6 /* WM_ACTIVATE */, 1 /* WA_ACTIVE */, 0);
+    win_from_cocoa(hwnd, 7 /* WM_SETFOCUS */, 0, 0);
+}
 static void input_items(char *script) {
     static int activated;   // (the first key: the game is told it is the active app, cocoa.c app_activated)
     char *save_ptr = NULL;
@@ -2907,7 +2916,7 @@ static void input_items(char *script) {
                 continue;
             }
             if (!activated++)
-                win_from_cocoa(0, 0x1C /* WM_ACTIVATEAPP */, 1, 0);
+                script_activate(rt_last_surface_hwnd);
             rt_log("[input] %s\n", what);
             for (int i = 0; i < 10; i++) {
                 cocoa_script_mouse_move(win->ns, dx / 10, dy / 10);
@@ -2943,7 +2952,7 @@ static void input_items(char *script) {
             continue;
         }
         if (!activated++)
-            win_from_cocoa(0, 0x1C /* WM_ACTIVATEAPP */, 1, 0);
+            script_activate(hwnd);
         rt_log("[input] %s\n", what);
         uint16_t ch = mac == 0x24 ? '\r' : mac == 0x35 ? 27 : 0;
         win_key_from_cocoa(hwnd, (uint16_t)mac, 1, 0, &ch, ch ? 1 : 0);

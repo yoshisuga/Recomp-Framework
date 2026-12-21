@@ -247,6 +247,8 @@ static void on_minimized(void *context, int minimized) {
 }
 
 static void on_focus(void *context, int focused) {
+    if (!focused && getenv("RT_INPUT_SCRIPT"))   // (as app_activated: a scripted game keeps its focus)
+        return;
     Window *win = context;
     win_from_cocoa(win->hwnd, WM_ACTIVATE, (uint64_t)focused, 0);
     win_from_cocoa(win->hwnd, focused ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
