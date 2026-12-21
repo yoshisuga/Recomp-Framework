@@ -19,6 +19,8 @@
 #include "host/process.h"
 #include <crt_externs.h>
 #include <unistd.h>
+#include <errno.h>
+#include <string.h>
 
 int rt_strict;   // RT_STRICT=1: abort on unimplemented imports
 
@@ -525,9 +527,19 @@ int rt_load_module(const GModule *module, const char *host_path) {
             munmap(image, module->size);
         return 0;
     }
-    FILE *file = fopen(host_path, "rb");
+    // an external drive's file system (exFAT over FSKit) can fail an open for a moment: try again before giving up
+    FILE *file = NULL;
+    for (int attempt = 0; attempt < 20 && !file; attempt++) {
+        file = fopen(host_path, "rb");
+        if (!file) {
+            rt_log("[rt] %s: cannot open %s: %s (attempt %d)\n", module->name, host_path, strerror(errno), attempt + 1);
+            if (errno == ENOENT)
+                break;
+            usleep(100000);
+        }
+    }
     if (!file) {
-        rt_log("[rt] %s: %s not found\n", module->name, host_path);
+        munmap(image, module->size);
         return 0;
     }
     if (fread(image, 1, 0x1000, file) != 0x1000) {

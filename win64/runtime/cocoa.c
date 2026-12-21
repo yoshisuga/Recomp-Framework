@@ -173,6 +173,16 @@ typedef struct {
     int client_width;
     int client_height;
 } Window;
+// a mouse message's position: the virtual cursor's while it is on (window.c; the Mac cursor is detached and stays
+// put, so a game that reads positions from its messages, as Indiana Jones and the Great Circle's menus and mouse look
+// do, would see the same point every time), else the Mac cursor's
+int rt_virtual_cursor_client(uint64_t hwnd, int *x, int *y);
+static uint64_t mouse_param(Window *win, const HostMouseState *mouse) {
+    int x, y;
+    if (rt_virtual_cursor_client(win->hwnd, &x, &y))
+        return make_param(x, y);
+    return make_param(mouse->x, mouse->y);
+}
 
 // The client rect the guest sees, in guest pixels.
 static void guest_client(Window *win, int *x, int *y, int *width, int *height) {
@@ -266,7 +276,7 @@ static uint64_t mk_flags(const HostMouseState *mouse) {
 static void button(Window *win, const HostMouseState *mouse, uint32_t msg, int vk, int down, int xbutton) {
     win_set_key(vk, down);
     if (!rt_raw_mouse_nolegacy())
-        win_from_cocoa(win->hwnd, msg, mk_flags(mouse) | (uint64_t)xbutton << 16, make_param(mouse->x, mouse->y));
+        win_from_cocoa(win->hwnd, msg, mk_flags(mouse) | (uint64_t)xbutton << 16, mouse_param(win, mouse));
 }
 
 static void on_mouse_button(void *context, int number, int down, const HostMouseState *mouse) {
@@ -350,7 +360,16 @@ static void on_mouse_moved(void *context, double dx_points, double dy_points, co
     if (!rt_cursor_moved(dx, dy))   // the virtual cursor (window.c) didn't take the motion
         keep_cursor_in_clip_rect();
     if (!rt_raw_mouse_nolegacy())
-        win_from_cocoa(win->hwnd, WM_MOUSEMOVE, mk_flags(mouse), make_param(mouse->x, mouse->y));
+        win_from_cocoa(win->hwnd, WM_MOUSEMOVE, mk_flags(mouse), mouse_param(win, mouse));
+}
+
+// RT_INPUT_SCRIPT's "mouse=dx/dy" (window.c): a mouse move of (dx, dy) points, as the Mac would send it
+void cocoa_script_mouse_move(void *cocoa_window, double dx_points, double dy_points) {
+    if (!cocoa_window)
+        return;
+    HostMouseState mouse = { 0 };
+    mouse.time_ns = host_uptime_ns();
+    on_mouse_moved(cocoa_window, dx_points, dy_points, &mouse);
 }
 
 static void on_scroll(void *context, double dy, int precise, const HostMouseState *mouse) {

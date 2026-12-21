@@ -2053,6 +2053,23 @@ int rt_cursor_moved(int dx, int dy) {
     pthread_mutex_unlock(&virtual_cursor_lock);
     return taken;
 }
+// The position mouse messages carry (WM_MOUSEMOVE, the button messages): the virtual cursor's, in hwnd's client
+// pixels, while it is on (the Mac cursor is detached then and stays put); 0: off, use the Mac cursor's
+int rt_virtual_cursor_client(uint64_t hwnd, int *x, int *y) {
+    pthread_mutex_lock(&virtual_cursor_lock);
+    int on = virtual_cursor_on;
+    double vx = virtual_cursor_x, vy = virtual_cursor_y;
+    pthread_mutex_unlock(&virtual_cursor_lock);
+    if (!on)
+        return 0;
+    Win *win = win_get(hwnd);
+    int32_t ox = 0, oy = 0;
+    if (win)
+        client_origin(win, &ox, &oy);
+    *x = (int)vx - ox;
+    *y = (int)vy - oy;
+    return 1;
+}
 static void update_virtual_cursor_locked(void) {
     pthread_mutex_lock(&virtual_cursor_lock);
     update_virtual_cursor();
@@ -2878,7 +2895,26 @@ static void input_items(char *script) {
             continue;
         *colon = 0;
         usleep((useconds_t)atoi(item) * 1000);
-        const char *what = colon + 1;
+        char *what = colon + 1;
+        if (!strncmp(what, "mouse=", 6)) {   // mouse=dx/dy: a mouse move in points, sent in 10 steps over 160 ms
+            double dx = atof(what + 6);
+            const char *slash = strchr(what, '/');
+            double dy = slash ? atof(slash + 1) : 0;
+            extern void cocoa_script_mouse_move(void *cocoa_window, double dx_points, double dy_points);
+            Win *win = win_get(rt_last_surface_hwnd);
+            if (!win || !win->ns) {
+                rt_log("[input] skipped %s\n", what);
+                continue;
+            }
+            if (!activated++)
+                win_from_cocoa(0, 0x1C /* WM_ACTIVATEAPP */, 1, 0);
+            rt_log("[input] %s\n", what);
+            for (int i = 0; i < 10; i++) {
+                cocoa_script_mouse_move(win->ns, dx / 10, dy / 10);
+                usleep(16000);
+            }
+            continue;
+        }
         if (!strncmp(what, "shot=", 5)) {
             rt_request_screenshot(what + 5);
             rt_log("[input] screenshot %s\n", what + 5);
@@ -2889,6 +2925,12 @@ static void input_items(char *script) {
             uint16_t mac;
         } names[] = { { "esc", 0x35 },   { "enter", 0x24 }, { "up", 0x7E },    { "down", 0x7D },     { "left", 0x7B },
                       { "right", 0x7C }, { "tab", 0x30 },   { "space", 0x31 }, { "backspace", 0x33 } };
+        int hold_ms = 60;   // "key*ms": hold it that long (a walk forward is 13*2000, W for two seconds)
+        char *star = strchr(what, '*');
+        if (star) {
+            hold_ms = atoi(star + 1);
+            *star = 0;
+        }
         int mac = -1;
         for (size_t i = 0; i < sizeof names / sizeof *names; i++)
             if (!strcmp(what, names[i].name))
@@ -2905,7 +2947,7 @@ static void input_items(char *script) {
         rt_log("[input] %s\n", what);
         uint16_t ch = mac == 0x24 ? '\r' : mac == 0x35 ? 27 : 0;
         win_key_from_cocoa(hwnd, (uint16_t)mac, 1, 0, &ch, ch ? 1 : 0);
-        usleep(60000);
+        usleep((useconds_t)hold_ms * 1000);
         win_key_from_cocoa(hwnd, (uint16_t)mac, 0, 0, NULL, 0);
     }
 }
