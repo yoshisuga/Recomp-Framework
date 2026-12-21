@@ -65,6 +65,20 @@ uint32_t get_last_error(void) {
 
 uint64_t g_process_heap;   // set by the kernel32 layer
 
+// every thread's TEB, for TlsAlloc / TlsFree (a TEB is never freed: a thread's stays listed after it exits)
+static uint64_t *tebs;
+static int teb_count, teb_capacity;
+static pthread_mutex_t tls_mu = PTHREAD_MUTEX_INITIALIZER;   // the TLS slots and the TEB list
+static void teb_add(uint64_t teb) {
+    pthread_mutex_lock(&tls_mu);
+    if (teb_count == teb_capacity) {
+        teb_capacity = teb_capacity ? teb_capacity * 2 : 256;
+        tebs = realloc(tebs, (size_t)teb_capacity * sizeof *tebs);
+    }
+    tebs[teb_count++] = teb;
+    pthread_mutex_unlock(&tls_mu);
+}
+
 void teb_init(CPU *c) {
     if (!peb) {
         peb = calloc(1, PEB_SIZE);
@@ -96,6 +110,7 @@ void teb_init(CPU *c) {
     if (gtls_index)
         wr32(gtls_index, 0);
     tls_add_thread(tls_array);
+    teb_add(teb);
 }
 
 // ---------------- static TLS of translated DLLs ----------------
@@ -171,12 +186,27 @@ void rt_module_tls_attach(const GModule *module) {
 // (one FLS slot apiece) runs past the first 64.
 #define TLS_EXPANSION 1024
 static uint64_t tls_used[1 + TLS_EXPANSION / 64];   // bitmap of the slots, 64 to a word
-static pthread_mutex_t tls_mu = PTHREAD_MUTEX_INITIALIZER;
+// (tls_mu held) a slot's value cleared in every thread, as Windows' TlsAlloc and TlsFree do. Without it a slot
+// freed and handed out again still holds each thread's old value: Indiana Jones and the Great Circle's heaps keep
+// a per-thread allocator in a slot they free with the heap, and a new game's job threads locked the freed ones.
+static void tls_clear_everywhere(uint32_t slot) {
+    for (int k = 0; k < teb_count; k++) {
+        uint64_t teb = tebs[k];
+        if (slot < TEB_TLS_SLOT_COUNT) {
+            wr64(teb + TEB_TLSSLOTS + 8 * slot, 0);
+            continue;
+        }
+        uint64_t expansion = rd64(teb + TEB_TLSEXPANSION);
+        if (expansion)
+            wr64(expansion + 8 * (slot - TEB_TLS_SLOT_COUNT), 0);
+    }
+}
 void I_kernel32_dll_TlsAlloc(CPU *c) {
     pthread_mutex_lock(&tls_mu);
     for (int slot = 0; slot < TEB_TLS_SLOT_COUNT + TLS_EXPANSION; slot++)
         if (!(tls_used[slot / 64] >> (slot % 64) & 1)) {
             tls_used[slot / 64] |= 1ull << (slot % 64);
+            tls_clear_everywhere((uint32_t)slot);
             pthread_mutex_unlock(&tls_mu);
             RET(slot);
             return;
@@ -187,8 +217,10 @@ void I_kernel32_dll_TlsAlloc(CPU *c) {
 void I_kernel32_dll_TlsFree(CPU *c) {
     uint32_t slot = (uint32_t)A0;
     pthread_mutex_lock(&tls_mu);
-    if (slot < TEB_TLS_SLOT_COUNT + TLS_EXPANSION)
+    if (slot < TEB_TLS_SLOT_COUNT + TLS_EXPANSION) {
         tls_used[slot / 64] &= ~(1ull << (slot % 64));
+        tls_clear_everywhere(slot);
+    }
     pthread_mutex_unlock(&tls_mu);
     RET(1);
 }
