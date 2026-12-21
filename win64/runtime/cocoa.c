@@ -119,6 +119,10 @@ void host_app_pixel_space(double *points_per_pixel, double *offset_x, double *of
 // ---------------- app ----------------
 
 static void app_activated(int active) {
+    // RT_INPUT_SCRIPT (window.c): the game stays the active app, so scripted keys reach it while another app is in
+    // front (a game ignores keys while it is in the background)
+    if (!active && getenv("RT_INPUT_SCRIPT"))
+        return;
     if (active) {
         win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0);
         rt_cursor_app_active(1);

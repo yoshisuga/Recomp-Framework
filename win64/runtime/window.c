@@ -2834,13 +2834,43 @@ void I_user32_dll_CallNextHookEx(CPU *c) {
 // ---------------- RT_INPUT_SCRIPT: scripted input for testing menus without a person ----------------
 // "ms:item,ms:item,...": after each delay (ms since the previous item) press a key or take a screenshot.
 // Items: esc enter up down left right tab space backspace, a mac key code number, or shot=/path.ppm.
+// "@/path" instead: items read from that file as lines are appended to it.
 // Keys go to the window the game renders into, like real key presses (window messages + DirectInput).
 #include <pthread.h>
 #include <unistd.h>
 extern uint64_t rt_last_surface_hwnd;
 void rt_request_screenshot(const char *path);
+static void input_items(char *script);
 static void *input_script(void *arg) {
     char *script = strdup((const char *)arg);
+    if (script[0] == '@') {   // "@/path": items appended to that file as the game runs (a line or more at a time)
+        FILE *f = NULL;
+        char line[4096];
+        while (!f) {
+            f = fopen(script + 1, "r");
+            if (!f)
+                usleep(200000);
+        }
+        for (;;) {
+            if (!fgets(line, sizeof line, f)) {
+                clearerr(f);
+                usleep(100000);
+                continue;
+            }
+            line[strcspn(line, "\r\n")] = 0;
+            if (!*line)
+                continue;
+            char *t = strdup(line);
+            input_items(t);
+            free(t);
+        }
+    }
+    input_items(script);
+    free(script);
+    return NULL;
+}
+static void input_items(char *script) {
+    static int activated;   // (the first key: the game is told it is the active app, cocoa.c app_activated)
     char *save_ptr = NULL;
     for (char *item = strtok_r(script, ",", &save_ptr); item; item = strtok_r(NULL, ",", &save_ptr)) {
         char *colon = strchr(item, ':');
@@ -2870,14 +2900,14 @@ static void *input_script(void *arg) {
             rt_log("[input] skipped %s\n", what);
             continue;
         }
+        if (!activated++)
+            win_from_cocoa(0, 0x1C /* WM_ACTIVATEAPP */, 1, 0);
         rt_log("[input] %s\n", what);
         uint16_t ch = mac == 0x24 ? '\r' : mac == 0x35 ? 27 : 0;
         win_key_from_cocoa(hwnd, (uint16_t)mac, 1, 0, &ch, ch ? 1 : 0);
         usleep(60000);
         win_key_from_cocoa(hwnd, (uint16_t)mac, 0, 0, NULL, 0);
     }
-    free(script);
-    return NULL;
 }
 __attribute__((constructor)) static void input_script_start(void) {
     const char *script = getenv("RT_INPUT_SCRIPT");
