@@ -15,7 +15,10 @@
 #include "cocoa.h"
 #include "host/process.h"
 #include "host/time.h"
+#include <dirent.h>
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <limits.h>
 #include <pthread.h>
 #include <time.h>
@@ -266,6 +269,9 @@ static pthread_mutex_t steam_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t now_ms(void) {
     return host_uptime_ns() / 1000000;
 }
+static int own_call(uint64_t handle) {   // a handle complete_call gave out
+    return (handle >> 32) == 0x53544541u;
+}
 static uint64_t complete_call(int id, const void *data, int size) {
     pthread_mutex_lock(&steam_mutex);
     uint64_t handle = next_call++;
@@ -366,7 +372,7 @@ static CallResult *offline_result(uint64_t handle) {
     return NULL;
 }
 static void ut_IsAPICallCompleted(CPU *c, int iface, int slot) {
-    if (S.online) {
+    if (S.online && !own_call(A1)) {
         bool failed = 0;
         bool done = S.IsAPICallCompleted(S.utils, A1, &failed);
         if (A2)
@@ -386,7 +392,7 @@ static void ut_GetAPICallFailureReason(CPU *c, int iface, int slot) {   // k_ESt
     RET((uint32_t)-1);
 }
 static void ut_GetAPICallResult(CPU *c, int iface, int slot) {
-    if (S.online) {
+    if (S.online && !own_call(A1)) {
         bool failed = 0;
         bool ok = S.GetAPICallResult(S.utils, A1, PTR(A2), (int)A3, (int)AN(4), &failed);
         if (AN(5))
@@ -1069,112 +1075,425 @@ int rt_steam_storage_delete(const char *name) {
     return S.remote_storage && f_FileDelete ? f_FileDelete(S.remote_storage, name) : 0;
 }
 
+
+// ---------------- ISteamRemoteStorage kept on this Mac (rt_game.steam_remote_storage == RT_STEAM_STORAGE_LOCAL) ----
+// For a game that keeps its profile and saves only through the API and fails without it (Indiana Jones and the Great
+// Circle: no profile, so no saves and the EULA every launch), with no Steam Cloud involved: the files are kept in the
+// app's data folder, steam_cloud/, and Steam is never asked. Asynchronous calls complete at once (their results go
+// out through the framework's own call results, with Steam online or not).
+#define LOCAL_STORAGE (rt_game.steam_remote_storage == RT_STEAM_STORAGE_LOCAL)
+#define LOCAL_QUOTA (1ull << 30)
+static void local_dir(char *out, size_t size) {
+    const char *data = rt_game_env("DATA_DIR");
+    const char *home = getenv("HOME");
+    if (data && *data)
+        snprintf(out, size, "%s/steam_cloud", data);
+    else
+        snprintf(out, size, "%s/Library/Application Support/%s/steam_cloud", home ? home : "/tmp", rt_game.data_name);
+}
+// the file a name stands for; 0 for a name that leaves the folder (an absolute path, a ".." part)
+static int local_path(const char *name, char *out, size_t size) {
+    if (!name || !*name || name[0] == '/' || name[0] == '\\')
+        return 0;
+    char dir[PATH_MAX];
+    local_dir(dir, sizeof dir);
+    int n = snprintf(out, size, "%s/", dir);
+    for (const char *p = name; *p && n < (int)size - 1; p++)
+        out[n++] = *p == '\\' ? '/' : *p;
+    out[n] = 0;
+    return !strstr(out + strlen(dir), "/../") && strcmp(out + n - (n >= 3 ? 3 : n), "/..") != 0;
+}
+static void local_make_parents(const char *path) {
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof buf, "%s", path);
+    for (char *p = buf + 1; *p; p++)
+        if (*p == '/') {
+            *p = 0;
+            mkdir(buf, 0755);
+            *p = '/';
+        }
+}
+static int local_write(const char *name, const void *data, uint32_t size) {
+    char path[PATH_MAX], tmp[PATH_MAX + 8];
+    if (!local_path(name, path, sizeof path))
+        return 0;
+    local_make_parents(path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);   // (a whole file or the old one, never half of one)
+    FILE *f = fopen(tmp, "wb");
+    if (!f)
+        return 0;
+    int ok = fwrite(data, 1, size, f) == size;
+    ok = fclose(f) == 0 && ok;
+    ok = ok && rename(tmp, path) == 0;
+    if (!ok)
+        unlink(tmp);
+    static int logged;
+    if (logged++ < 20)
+        rt_log("[steam] storage (this Mac): wrote %s, %u bytes%s\n", name, size, ok ? "" : ": FAILED");
+    return ok;
+}
+static int64_t local_size(const char *name) {
+    char path[PATH_MAX];
+    struct stat st;
+    return local_path(name, path, sizeof path) && stat(path, &st) == 0 && S_ISREG(st.st_mode) ? (int64_t)st.st_size : -1;
+}
+// reads up to size bytes from offset; -1 when there's no such file
+static int64_t local_read(const char *name, void *out, uint64_t offset, uint32_t size) {
+    char path[PATH_MAX];
+    if (!local_path(name, path, sizeof path))
+        return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    int64_t n = fseeko(f, (off_t)offset, SEEK_SET) == 0 ? (int64_t)fread(out, 1, size, f) : 0;
+    fclose(f);
+    return n;
+}
+// the files, relative names, for GetFileCount / GetFileNameAndSize (listed again at each GetFileCount)
+static char local_names[512][260];
+static int32_t local_sizes[512];
+static int local_count;
+static void local_list_in(const char *dir, const char *prefix) {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while (d && (e = readdir(d)) && local_count < 512) {
+        if (e->d_name[0] == '.' || strstr(e->d_name, ".tmp"))
+            continue;
+        char path[PATH_MAX], rel[260];
+        struct stat st;
+        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        snprintf(rel, sizeof rel, "%s%s", prefix, e->d_name);
+        if (stat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            char sub[260];
+            snprintf(sub, sizeof sub, "%s/", rel);
+            local_list_in(path, sub);
+        } else if (S_ISREG(st.st_mode)) {
+            snprintf(local_names[local_count], sizeof local_names[0], "%s", rel);
+            local_sizes[local_count++] = (int32_t)st.st_size;
+        }
+    }
+    if (d)
+        closedir(d);
+}
+static uint64_t local_used(void) {
+    uint64_t used = 0;
+    for (int i = 0; i < local_count; i++)
+        used += (uint64_t)local_sizes[i];
+    return used;
+}
+static void local_list(void) {
+    char dir[PATH_MAX];
+    local_dir(dir, sizeof dir);
+    local_count = 0;
+    local_list_in(dir, "");
+}
+// FileReadAsync's reads, until FileReadAsyncComplete takes them
+static struct { uint64_t handle; void *data; uint32_t size; } local_reads[16];
+// write streams: a buffer each, written as one file at close
+static struct { int open; char name[260]; uint8_t *data; size_t size; } local_streams[8];
+
 static void rs_FileWrite(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_WRITE, 0)
+    if (LOCAL_STORAGE) {
+        RET((int32_t)A3 >= 0 && local_write(name, PTR(A2), (uint32_t)A3));
+        return;
+    }
     NEED(FileWrite)
     RET(f_FileWrite(S.remote_storage, name, PTR(A2), (int32_t)A3));
 }
 static void rs_FileRead(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_READ, 0)
+    if (LOCAL_STORAGE) {
+        int64_t n = (int32_t)A3 > 0 ? local_read(name, PTR(A2), 0, (uint32_t)A3) : 0;
+        RET((uint32_t)(n < 0 ? 0 : n));
+        return;
+    }
     NEED(FileRead)
     RET((uint32_t)f_FileRead(S.remote_storage, name, PTR(A2), (int32_t)A3));
 }
 static void rs_FileWriteAsync(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_WRITE, 0)
+    if (LOCAL_STORAGE) {   // -> RemoteStorageFileWriteAsyncComplete_t (1331): EResult
+        int32_t eresult = local_write(name, PTR(A2), (uint32_t)A3) ? 1 : 2;   // k_EResultOK / k_EResultFail
+        RET(complete_call(1331, &eresult, 4));
+        return;
+    }
     NEED(FileWriteAsync)
     RET(f_FileWriteAsync(S.remote_storage, name, PTR(A2), (uint32_t)A3));
 }
 static void rs_FileReadAsync(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_READ, 0)
+    if (LOCAL_STORAGE) {   // -> RemoteStorageFileReadAsyncComplete_t (1332): call, EResult, offset, bytes read
+        uint32_t want = (uint32_t)A3;
+        void *data = malloc(want ? want : 1);
+        int64_t n = data ? local_read(name, data, (uint32_t)A2, want) : -1;
+        uint8_t r[24] = { 0 };
+        int32_t eresult = n < 0 ? 9 : 1;   // k_EResultFileNotFound / k_EResultOK
+        uint32_t offset = (uint32_t)A2, got = n < 0 ? 0 : (uint32_t)n;
+        pthread_mutex_lock(&steam_mutex);
+        uint64_t handle = next_call;   // (the handle complete_call is about to hand out)
+        pthread_mutex_unlock(&steam_mutex);
+        memcpy(r, &handle, 8);
+        memcpy(r + 8, &eresult, 4);
+        memcpy(r + 12, &offset, 4);
+        memcpy(r + 16, &got, 4);
+        uint64_t call = complete_call(1332, r, sizeof r);
+        if (call != handle) {   // another call came in between: the result names this one
+            memcpy(r, &call, 8);
+            pthread_mutex_lock(&steam_mutex);
+            CallResult *result = offline_result(call);
+            if (result)
+                memcpy(result->data, r, 8);
+            pthread_mutex_unlock(&steam_mutex);
+        }
+        pthread_mutex_lock(&steam_mutex);
+        int slot_ = (int)(call % 16);
+        free(local_reads[slot_].data);
+        local_reads[slot_].handle = call;
+        local_reads[slot_].data = data;
+        local_reads[slot_].size = got;
+        pthread_mutex_unlock(&steam_mutex);
+        RET(call);
+        return;
+    }
     NEED(FileReadAsync)
     RET(f_FileReadAsync(S.remote_storage, name, (uint32_t)A2, (uint32_t)A3));
 }
 static void rs_FileReadAsyncComplete(CPU *c, int iface, int slot) {
+    if (LOCAL_STORAGE) {   // (call, buffer, bytes to copy)
+        int ok = 0;
+        pthread_mutex_lock(&steam_mutex);
+        int slot_ = (int)(A1 % 16);
+        if (local_reads[slot_].handle == A1 && local_reads[slot_].data) {
+            uint32_t n = (uint32_t)A3 < local_reads[slot_].size ? (uint32_t)A3 : local_reads[slot_].size;
+            memcpy(PTR(A2), local_reads[slot_].data, n);
+            free(local_reads[slot_].data);
+            local_reads[slot_].data = NULL;
+            local_reads[slot_].handle = 0;
+            ok = 1;
+        }
+        pthread_mutex_unlock(&steam_mutex);
+        RET(ok);
+        return;
+    }
     NEED(FileReadAsyncComplete)
     RET(f_FileReadAsyncComplete(S.remote_storage, A1, PTR(A2), (uint32_t)A3));
 }
 static void rs_FileForget(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_DELETE, 0)
+    if (LOCAL_STORAGE) {   // (kept on this Mac only already)
+        RET(local_size(name) >= 0);
+        return;
+    }
     NEED(FileForget)
     RET(f_FileForget(S.remote_storage, name));
 }
 static void rs_FileDelete(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_DELETE, 0)
+    if (LOCAL_STORAGE) {
+        char path[PATH_MAX];
+        RET(local_path(name, path, sizeof path) && unlink(path) == 0);
+        return;
+    }
     NEED(FileDelete)
     RET(f_FileDelete(S.remote_storage, name));
 }
 static void rs_FileShare(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_SHARE, 0)
+    if (LOCAL_STORAGE) {   // nothing is shared: k_uAPICallInvalid
+        RET(0);
+        return;
+    }
     NEED(FileShare)
     RET(f_FileShare(S.remote_storage, name));
 }
 static void rs_SetSyncPlatforms(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_SETTING, 0)
+    if (LOCAL_STORAGE) {
+        RET(1);
+        return;
+    }
     NEED(SetSyncPlatforms)
     RET(f_SetSyncPlatforms(S.remote_storage, name, (int)A2));
 }
 static void rs_StreamOpen(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_STREAM, ~0ull)
+    if (LOCAL_STORAGE) {
+        pthread_mutex_lock(&steam_mutex);
+        int k = 0;
+        while (k < 8 && local_streams[k].open)
+            k++;
+        if (k < 8) {
+            local_streams[k].open = 1;
+            snprintf(local_streams[k].name, sizeof local_streams[k].name, "%s", name);
+            local_streams[k].data = NULL;
+            local_streams[k].size = 0;
+        }
+        pthread_mutex_unlock(&steam_mutex);
+        RET(k < 8 ? (uint64_t)(0x10000 + k) : ~0ull);
+        return;
+    }
     NEED(FileWriteStreamOpen)
     RET(f_FileWriteStreamOpen(S.remote_storage, name));
 }
 static void rs_StreamChunk(CPU *c, int iface, int slot) {
     RS_ASK(RT_RS_STREAM, 0)
+    if (LOCAL_STORAGE) {
+        uint64_t k = A1 - 0x10000;
+        int ok = 0;
+        pthread_mutex_lock(&steam_mutex);
+        if (k < 8 && local_streams[k].open && (int32_t)A3 >= 0) {
+            uint8_t *grown = realloc(local_streams[k].data, local_streams[k].size + (uint32_t)A3 + 1);
+            if (grown) {
+                memcpy(grown + local_streams[k].size, PTR(A2), (uint32_t)A3);
+                local_streams[k].data = grown;
+                local_streams[k].size += (uint32_t)A3;
+                ok = 1;
+            }
+        }
+        pthread_mutex_unlock(&steam_mutex);
+        RET(ok);
+        return;
+    }
     NEED(FileWriteStreamWriteChunk)
     RET(f_FileWriteStreamWriteChunk(S.remote_storage, A1, PTR(A2), (int32_t)A3));
 }
 static void rs_StreamClose(CPU *c, int iface, int slot) {
     RS_ASK(RT_RS_STREAM, 0)
+    if (LOCAL_STORAGE) {
+        uint64_t k = A1 - 0x10000;
+        int ok = 0;
+        if (k < 8 && local_streams[k].open) {
+            ok = local_write(local_streams[k].name, local_streams[k].data ? local_streams[k].data : (uint8_t *)"",
+                             (uint32_t)local_streams[k].size);
+            free(local_streams[k].data);
+            local_streams[k].data = NULL;
+            local_streams[k].open = 0;
+        }
+        RET(ok);
+        return;
+    }
     NEED(FileWriteStreamClose)
     RET(f_FileWriteStreamClose(S.remote_storage, A1));
 }
 static void rs_StreamCancel(CPU *c, int iface, int slot) {
     RS_ASK(RT_RS_STREAM, 0)
+    if (LOCAL_STORAGE) {
+        uint64_t k = A1 - 0x10000;
+        if (k < 8 && local_streams[k].open) {
+            free(local_streams[k].data);
+            local_streams[k].data = NULL;
+            local_streams[k].open = 0;
+        }
+        RET(k < 8);
+        return;
+    }
     NEED(FileWriteStreamCancel)
     RET(f_FileWriteStreamCancel(S.remote_storage, A1));
 }
 static void rs_FileExists(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_READ, 0)
+    if (LOCAL_STORAGE) {
+        RET(local_size(name) >= 0);
+        return;
+    }
     NEED(FileExists)
     RET(f_FileExists(S.remote_storage, name));
 }
 static void rs_FilePersisted(CPU *c, int iface, int slot) {
+    if (LOCAL_STORAGE) {
+        RET(local_size(STR(A1)) >= 0);
+        return;
+    }
     NEED(FilePersisted)
     RET(f_FilePersisted(S.remote_storage, STR(A1)));
 }
 static void rs_GetFileSize(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_READ, 0)
+    if (LOCAL_STORAGE) {
+        int64_t n = local_size(name);
+        RET((uint32_t)(n < 0 ? 0 : n));
+        return;
+    }
     NEED(GetFileSize)
     RET((uint32_t)f_GetFileSize(S.remote_storage, name));
 }
 static void rs_GetFileTimestamp(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_READ, 0)
+    if (LOCAL_STORAGE) {
+        char path[PATH_MAX];
+        struct stat st;
+        RET(local_path(name, path, sizeof path) && stat(path, &st) == 0 ? (uint64_t)st.st_mtime : 0);
+        return;
+    }
     NEED(GetFileTimestamp)
     RET((uint64_t)f_GetFileTimestamp(S.remote_storage, name));
 }
 static void rs_GetSyncPlatforms(CPU *c, int iface, int slot) {
+    if (LOCAL_STORAGE) {   // k_ERemoteStoragePlatformAll
+        RET(0xFFFFFFFFu);
+        return;
+    }
     NEED(GetSyncPlatforms)
     RET((uint32_t)f_GetSyncPlatforms(S.remote_storage, STR(A1)));
 }
 static void rs_GetFileCount(CPU *c, int iface, int slot) {
     RS_ASK(RT_RS_LIST, 0)
+    if (LOCAL_STORAGE) {
+        pthread_mutex_lock(&steam_mutex);
+        local_list();
+        int n = local_count;
+        pthread_mutex_unlock(&steam_mutex);
+        RET((uint32_t)n);
+        return;
+    }
     NEED(GetFileCount)
     RET((uint32_t)f_GetFileCount(S.remote_storage));
 }
 static void rs_GetFileNameAndSize(CPU *c, int iface, int slot) {
+    if (LOCAL_STORAGE) {   // (the names live in host memory, which the guest can read)
+        int i = (int)A1;
+        static const char none[] = "";
+        if (A2)
+            wr32(A2, i >= 0 && i < local_count ? (uint32_t)local_sizes[i] : 0);
+        RET(i >= 0 && i < local_count ? G(local_names[i]) : G(none));
+        return;
+    }
     NEED(GetFileNameAndSize)
     // the name lives in the Steam client's memory, which the guest can read (identity-mapped host pointers)
     RET((uint64_t)(uintptr_t)f_GetFileNameAndSize(S.remote_storage, (int)A1, PTR(A2)));
 }
 static void rs_GetQuota(CPU *c, int iface, int slot) {
+    if (LOCAL_STORAGE) {   // (total, available): 1 GB
+        pthread_mutex_lock(&steam_mutex);
+        local_list();
+        uint64_t used = local_used();
+        pthread_mutex_unlock(&steam_mutex);
+        if (A1)
+            wr64(A1, LOCAL_QUOTA);
+        if (A2)
+            wr64(A2, used < LOCAL_QUOTA ? LOCAL_QUOTA - used : 0);
+        RET(1);
+        return;
+    }
     NEED(GetQuota)
     RET(f_GetQuota(S.remote_storage, PTR(A1), PTR(A2)));
 }
 static void rs_CloudForAccount(CPU *c, int iface, int slot) {
+    if (LOCAL_STORAGE) {
+        RET(1);
+        return;
+    }
     NEED(IsCloudEnabledForAccount)
     RET(f_IsCloudEnabledForAccount(S.remote_storage));
 }
 static void rs_CloudForApp(CPU *c, int iface, int slot) {
+    if (LOCAL_STORAGE) {
+        RET(1);
+        return;
+    }
     NEED(IsCloudEnabledForApp)
     RET(f_IsCloudEnabledForApp(S.remote_storage));
 }
@@ -1182,12 +1501,19 @@ static void rs_SetCloudForApp(CPU *c, int iface, int slot) {
     char name_buf[8];
     if (!rt_steam_storage_name(RT_RS_SETTING, "", name_buf, sizeof name_buf))
         return;
+    if (LOCAL_STORAGE)
+        return;
     NEED(SetCloudEnabledForApp)
     f_SetCloudEnabledForApp(S.remote_storage, (bool)(A1 & 0xff));
 }
 static void remote_storage_slots(void) {
     if (!rt_game.steam_remote_storage)
         return;
+    if (LOCAL_STORAGE) {
+        char dir[PATH_MAX];
+        local_dir(dir, sizeof dir);
+        rt_log("[steam] storage: kept on this Mac, in %s (no Steam Cloud)\n", dir);
+    }
     static const slotfn methods[] = {
         rs_FileWrite,   rs_FileRead,         rs_FileWriteAsync,   rs_FileReadAsync,    rs_FileReadAsyncComplete,
         rs_FileForget,  rs_FileDelete,       rs_FileShare,        rs_SetSyncPlatforms, rs_StreamOpen,
@@ -1869,7 +2195,7 @@ void I_steam_api64_dll_SteamAPI_UnregisterCallback(CPU *c) {
 // SteamAPI_RegisterCallResult(CCallbackBase *cb, SteamAPICall_t h)
 void I_steam_api64_dll_SteamAPI_RegisterCallResult(CPU *c) {
     pthread_mutex_lock(&steam_mutex);
-    if (S.online) {
+    if (S.online && !own_call(A1)) {   // (a call the framework completes itself is delivered by it, online too)
         Twin *twin = twin_new(c, A0, (int)rd32(A0 + CALLBACK_ID), A1);
         twin_register(twin);
         rt_log("[steam] RegisterCallResult(id %d, handle %llx)\n", twin->id, (unsigned long long)A1);
@@ -1957,8 +2283,10 @@ static void poll_call_results(void) {
         twin_fire(twin, data, failed);
     }
 }
+static void deliver_own_results(CPU *c);
 void I_steam_api64_dll_SteamAPI_RunCallbacks(CPU *c) {
     if (S.online) {
+        deliver_own_results(c);   // (calls the framework completes itself: storage kept on this Mac)
         // handlers may register/unregister (smu is not held while Steam dispatches)
         CPU *outer_cpu = callback_cpu;
         callback_cpu = c;
@@ -1974,6 +2302,11 @@ void I_steam_api64_dll_SteamAPI_RunCallbacks(CPU *c) {
         }
         return;
     }
+    deliver_own_results(c);
+}
+// the call results the framework made (complete_call) whose handlers are registered: all of them offline, the
+// local storage's online
+static void deliver_own_results(CPU *c) {
     for (;;) {
         Reg registration = { 0, 0 };
         CallResult *result = NULL;
@@ -1993,7 +2326,7 @@ void I_steam_api64_dll_SteamAPI_RunCallbacks(CPU *c) {
             return;
         static int logged;
         if (logged++ < 3)
-            rt_log("[steam] call result %d for handle %llx delivered (offline failure)\n", result->id,
+            rt_log("[steam] call result %d for handle %llx delivered (the framework's own)\n", result->id,
                    (unsigned long long)result->handle);
         deliver(c, registration.obj, result->data, 0, registration.handle);
     }

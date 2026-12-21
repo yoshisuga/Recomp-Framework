@@ -70,7 +70,8 @@ typedef struct {
     int virtual_cursor;
     // ISteamRemoteStorage (v012-v014 layout) goes to the Steam client: a game that keeps its saves in Steam Cloud
     // through the API (not files Auto-Cloud syncs) shares them with its Windows release. 0: every method answers 0
-    // (cloud off, no files)
+    // (cloud off, no files). RT_STEAM_STORAGE_LOCAL: the files are kept on this Mac instead (the data folder's
+    // steam_cloud/), Steam never asked: for a game that keeps its profile only through the API and fails without it
     int steam_remote_storage;
     // WinHttpCheckPlatform reports WinHTTP unavailable, so the game makes no web requests (telemetry, online config).
     // Needs the check to come after SteamAPI_Init, unless offline is forced by <PREFIX>_STEAM_OFFLINE.
@@ -146,6 +147,7 @@ int rt_started_by_recomp_launcher(void);
 // changes something. op is what the call does; name is the file ("" for calls without one). It returns the name to
 // use (name itself, or another one written to buf), or NULL to refuse the call, which then fails as Steam would
 // report it. The default lets every call through as it is. RT_RS_LIST comes before the game counts the files.
+#define RT_STEAM_STORAGE_LOCAL 2   // rt_game.steam_remote_storage: files kept on this Mac, no Steam Cloud
 enum { RT_RS_READ, RT_RS_WRITE, RT_RS_DELETE, RT_RS_SHARE, RT_RS_STREAM, RT_RS_SETTING, RT_RS_LIST };
 const char *rt_steam_storage_name(int op, const char *name, char *buf, size_t n);
 // for such a hook: the files Steam holds for the game (count -1 without Steam), whether one exists, and deleting one
