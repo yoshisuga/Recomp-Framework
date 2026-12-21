@@ -2078,6 +2078,8 @@ static void update_virtual_cursor_locked(void) {
 void rt_cursor_app_active(int active) {
     pthread_mutex_lock(&virtual_cursor_lock);
     app_active = active;
+    if (!active)
+        clip_on = 0;   // Windows lifts ClipCursor when another app comes to the front (the game clips again on activation)
     update_virtual_cursor();
     pthread_mutex_unlock(&virtual_cursor_lock);
 }
@@ -2132,7 +2134,7 @@ void I_user32_dll_GetCursorPos(CPU *c) {
 void I_user32_dll_SetCursorPos(CPU *c) {
     CURSOR_TRACE("SetCursorPos(%d,%d) from %llx\n", (int32_t)A0, (int32_t)A1, (unsigned long long)rd64(c->rsp));
     pthread_mutex_lock(&virtual_cursor_lock);
-    if (virtual_cursor_on) {
+    if (virtual_cursor_on || !app_active) {   // (in the background the Mac cursor is the user's: never moved)
         virtual_cursor_x = (int32_t)A0;
         virtual_cursor_y = (int32_t)A1;
     } else {

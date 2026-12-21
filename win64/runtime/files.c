@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <string.h>
 #include <strings.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -488,16 +489,28 @@ void I_kernel32_dll_CreateFileW(CPU *c) {
     create_file(c, 1);
 }
 
+// A read that failed for a moment: an external drive's file system (exFAT over FSKit) has failed reads with an I/O
+// error that the next try did not repeat, and the game crashes on a failed read. 1: try again (after a pause, logged).
+static int read_retry(int err, int *attempts, int fd) {
+    if (err == EINTR)
+        return 1;
+    if ((err != EIO && err != EAGAIN && err != ETIMEDOUT && err != ENXIO) || ++*attempts > 20)
+        return 0;
+    rt_log("[files] read failed on fd %d: %s; trying again (%d)\n", fd, strerror(err), *attempts);
+    usleep(50000);
+    return 1;
+}
 // full transfer (regular files); one call for terminals/pipes. offset < 0: use the file position.
 static int64_t io_all(int fd, uint8_t *buf, size_t size, int64_t offset, int is_write) {
     size_t done = 0;
+    int attempts = 0;
     while (done < size) {
         ssize_t moved = offset >= 0
                             ? (is_write ? pwrite(fd, buf + done, size - done, offset + (int64_t)done)
                                         : pread(fd, buf + done, size - done, offset + (int64_t)done))
                             : (is_write ? write(fd, buf + done, size - done) : read(fd, buf + done, size - done));
         if (moved < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR || (!is_write && offset >= 0 && read_retry(errno, &attempts, fd)))
                 continue;
             return done ? (int64_t)done : -1;
         }
@@ -605,6 +618,7 @@ void I_kernel32_dll_ReadFileScatter(CPU *c) {
     size_t total = 0;
     size_t npages = (size + page - 1) / page;
     struct iovec iov[256];
+    int attempts = 0;
     while (total < size) {
         int iov_count = 0;
         size_t want = 0;
@@ -615,8 +629,9 @@ void I_kernel32_dll_ReadFileScatter(CPU *c) {
         }
         ssize_t read_bytes = preadv(fd, iov, iov_count, offset + (int64_t)total);
         if (read_bytes < 0) {
-            if (errno == EINTR)
+            if (read_retry(errno, &attempts, fd))
                 continue;
+            rt_log("[files] ReadFileScatter failed on fd %d: %s\n", fd, strerror(errno));
             ovl_done(file, ovl, STATUS_UNSUCCESSFUL, total);
             set_last_error(errno_err(errno, NULL));
             RET(0);

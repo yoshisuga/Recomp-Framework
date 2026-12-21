@@ -118,11 +118,13 @@ void host_app_pixel_space(double *points_per_pixel, double *offset_x, double *of
 
 // ---------------- app ----------------
 
+static atomic_int app_is_active = 1;   // the Mac app is frontmost: mouse motion is the game's
 static void app_activated(int active) {
     // RT_INPUT_SCRIPT (window.c): the game stays the active app, so scripted keys reach it while another app is in
     // front (a game ignores keys while it is in the background)
     if (!active && getenv("RT_INPUT_SCRIPT"))
         return;
+    app_is_active = active;
     if (active) {
         win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0);
         rt_cursor_app_active(1);
@@ -347,6 +349,8 @@ static void on_mouse_moved(void *context, double dx_points, double dy_points, co
     // whole pixels for the game, the fractions carried to the next move (slow motion would round to nothing)
     static double carried_x;
     static double carried_y;
+    if (!app_is_active)   // the pointer moving over the window while another app is in front: not the game's
+        return;
     count_motion_event(dx_points, dy_points, mouse->time_ns);
     carried_x += dx_points * pixels_per_point * mouse_scale();
     carried_y += dy_points * pixels_per_point * mouse_scale();

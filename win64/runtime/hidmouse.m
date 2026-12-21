@@ -9,6 +9,7 @@
 #include <IOKit/hid/IOHIDManager.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <stdlib.h>
 #include "rt.h"
 #include "game.h"
 
@@ -29,7 +30,10 @@ static void on_value(void *context, IOReturn result, void *sender, IOHIDValueRef
     if (usage != kHIDUsage_GD_X && usage != kHIDUsage_GD_Y)
         return;
     long counts = IOHIDValueGetIntegerValue(value);
-    if (!counts || !app_active || !rt_raw_mouse_registered())
+    static int scripted = -1;   // RT_INPUT_SCRIPT: the script is the mouse (the real one belongs to whatever app is in front)
+    if (scripted < 0)
+        scripted = getenv("RT_INPUT_SCRIPT") != NULL;
+    if (!counts || !app_active || scripted || !rt_raw_mouse_registered())
         return;
     if (usage == kHIDUsage_GD_X)
         rt_raw_mouse_counts((int)counts, 0);
