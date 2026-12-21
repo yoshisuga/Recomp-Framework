@@ -56,7 +56,17 @@ static void slot_default(CPU *c, int iface, int slot) {
     }
     RET(0);
 }
+// SteamUser022 (SDK 1.57) put GetAuthTicketForWebApi at slot 14, after GetAuthSessionTicket: every later ISteamUser
+// slot moved down one from the SteamUser018 layout the handlers are set for (Indiana Jones and the Great Circle: 023)
+static int user_web_api_slot;
 static void dispatch(CPU *c, int iface, int slot) {
+    if (iface == IF_USER && user_web_api_slot && slot >= 14) {
+        if (slot == 14) {   // GetAuthTicketForWebApi(identity) -> HAuthTicket: none (k_HAuthTicketInvalid)
+            slot_default(c, iface, slot);
+            return;
+        }
+        slot--;
+    }
     slotfn handler = slot_handlers[iface][slot];
     (handler ? handler : slot_default)(c, iface, slot);
 }
@@ -473,6 +483,7 @@ static void a_BIsDlcInstalled(CPU *c, int iface, int slot) {
     FLAT(bool, GetImageRGBA, int, uint8_t *, int) \
     FLAT(const char *, GetFriendRichPresence, uint64_t, const char *) \
     FLAT(bool, IsOverlayEnabled) \
+    FLAT(const char *, GetSteamUILanguage) \
     FLAT(bool, RequestCurrentStats) \
     FLAT(bool, GetStatInt32, const char *, int32_t *) \
     FLAT(bool, GetStatFloat, const char *, float *) \
@@ -874,6 +885,13 @@ static void ut_IsSteamRunningOnSteamDeck(CPU *c, int iface, int slot) {
 }
 // ISteamUtils007 17 IsOverlayEnabled: the game only offers "Invite friend" when the overlay is on; the invite dialog
 // above stands in for it
+// ISteamUtils 23 GetSteamUILanguage -> const char * (Steam's own language: "english", ...). Never NULL: games compare
+// it as a string (Indiana Jones and the Great Circle reads it once online). The string lives in host memory.
+static void ut_GetSteamUILanguage(CPU *c, int iface, int slot) {
+    static const char english[] = "english";
+    const char *language = S.online && f_GetSteamUILanguage ? f_GetSteamUILanguage(S.utils) : NULL;
+    RET(G(language && *language ? language : english));
+}
 static void ut_IsOverlayEnabled(CPU *c, int iface, int slot) {
     static int logged;
     int real = S.online && f_IsOverlayEnabled && f_IsOverlayEnabled(S.utils);
@@ -1257,6 +1275,7 @@ __attribute__((constructor)) static void steam_slots(void) {
     slot_handlers[IF_UTILS][5] = ut_ImageSize;
     slot_handlers[IF_UTILS][6] = ut_ImageRGBA;
     slot_handlers[IF_UTILS][17] = ut_IsOverlayEnabled;
+    slot_handlers[IF_UTILS][23] = ut_GetSteamUILanguage;
     slot_handlers[IF_UTILS][34] = ut_IsSteamRunningOnSteamDeck;
     slot_handlers[IF_USERSTATS][0] = us_Request;
     slot_handlers[IF_USERSTATS][1] = us_GetStat;
@@ -2048,6 +2067,8 @@ static const char *version_string(uint64_t address) {
 }
 static uint64_t iface_for(const char *version) {
     int iface = iface_for_version(version);
+    if (iface == IF_USER && atoi(version + strlen("SteamUser")) >= 22)
+        user_web_api_slot = 1;
     static int logged[NIF];
     if (iface == IF_GENERIC || !logged[iface]++)
         rt_log("[steam] interface %s -> %s\n", version, if_names[iface]);

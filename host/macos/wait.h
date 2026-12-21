@@ -6,6 +6,15 @@ static inline void host_wait_on_address(_Atomic uint32_t *word, uint32_t expecte
     os_sync_wait_on_address((void *)word, expected, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
 }
 
+static inline void host_wait_on_address_for(_Atomic uint32_t *word, uint32_t expected, uint64_t ns) {
+    os_sync_wait_on_address_with_timeout((void *)word, expected, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                         OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+}
+
 static inline void host_wake_one(_Atomic uint32_t *word) {
     os_sync_wake_by_address_any((void *)word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+}
+
+static inline void host_wake_all(_Atomic uint32_t *word) {
+    os_sync_wake_by_address_all((void *)word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }

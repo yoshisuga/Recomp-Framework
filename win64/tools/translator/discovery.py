@@ -10,6 +10,7 @@ import bisect
 import collections
 import re
 import struct
+import sys
 
 import capstone as cs
 
@@ -76,8 +77,10 @@ class PdataRanges:
 
 
 class Translator:
-    def __init__(self, path, base=None, v8_builtins=None):
+    def __init__(self, path, base=None, v8_builtins=None, not_functions=()):
         self.pe = PE(path, base)
+        # --not-functions: addresses the scans may take for function starts that are not (see discover)
+        self.not_functions = set(not_functions)
         self.md = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)
         self.md.detail = True
         self.unsupported = collections.Counter()
@@ -179,6 +182,7 @@ class Translator:
         self.scan_leaf_functions(code, sweep, covered, starts)
         starts = {start for start in starts if start not in pe.chain_parent}
         starts = self.drop_mid_instruction_starts(sweep, starts)
+        starts = self.drop_not_functions(starts)
         self.funcs = sorted(starts)
         functions = set(self.funcs)
         chained_parts = collections.defaultdict(list)
@@ -410,6 +414,26 @@ class Translator:
             print("dropped %d mid-instruction starts: %s" % (len(drop), dropped))
             starts -= drop
         return starts
+
+    def drop_not_functions(self, starts):
+        """Drops the starts a project names as not functions (--not-functions). A junk start found while scanning
+        padding or data is dropped by drop_mid_instruction_starts, but what the scan found from it stays: a branch
+        target inside a leaf function then cuts that function's region short, and its own jump table's cases fall
+        outside it (they become calls to functions that do not exist). Naming such a target here keeps the function
+        whole. A start with .pdata is never dropped."""
+        if not self.not_functions:
+            return starts
+        unknown = sorted(self.not_functions - starts)
+        if unknown:
+            print("--not-functions: not found as starts (nothing to drop): " + " ".join("%x" % a for a in unknown))
+        protected = sorted(self.not_functions & set(self.pe.pdata))
+        if protected:
+            sys.exit("--not-functions: these have .pdata, so they are functions: "
+                     + " ".join("%x" % a for a in protected))
+        drop = self.not_functions & starts
+        if drop:
+            print("dropped %d starts named in --not-functions" % len(drop))
+        return starts - drop
 
     def runs_across(self, sweep, start, next_start):
         """Whether the straight-line code from start has an instruction that spans next_start."""

@@ -5,6 +5,7 @@
 // constant semaphore releases wake all ~20 workers each time, piling them up on handles_mutex.
 #include "rt.h"
 #include "handles.h"
+#include "tables.h"
 #include <stdlib.h>
 #include <sys/sysctl.h>
 #include <pthread/qos.h>
@@ -820,9 +821,28 @@ uint64_t thread_self_handle(void) {
 #define MIN_THREAD_STACK (1u << 20)   // also the default
 #define TEB_THREAD_ID 0x48   // ClientId.UniqueThread
 // A guest thread running start(param): its handle (0 on failure), and its id in *tid. Also std::thread (_Thrd_start).
+// The exe's default stack reserve (its PE header's SizeOfStackReserve; MIN_THREAD_STACK when unreadable). A Windows
+// thread's stack is never smaller: an asked size below it is only what is committed at first. Indiana Jones and the
+// Great Circle's loading threads put 2 MB frames on stacks it asked 0 or less for (its reserve is 8 MB).
+#define IMAGE_DOS_SIGNATURE 0x5A4D
+#define OPTIONAL_HEADER_STACK_RESERVE (24 + 72)   // from the PE signature: file header, then the PE32+ field
+static uint64_t default_thread_stack(void) {
+    static uint64_t reserve;
+    if (!reserve) {
+        uint64_t found = MIN_THREAD_STACK;
+        if (rd16(gimage_base) == IMAGE_DOS_SIGNATURE) {
+            uint64_t pe = gimage_base + rd32(gimage_base + 0x3c);
+            uint64_t asked = rd64(pe + OPTIONAL_HEADER_STACK_RESERVE);
+            if (asked > found && asked <= (256u << 20))
+                found = asked;
+        }
+        reserve = found;
+    }
+    return reserve;
+}
 uint64_t rt_create_thread(uint64_t stack, uint64_t start, uint64_t param, uint32_t flags, uint32_t *tid) {
-    if (stack < MIN_THREAD_STACK)
-        stack = MIN_THREAD_STACK;
+    if (stack < default_thread_stack())
+        stack = default_thread_stack();
     ThreadStart *start_info = calloc(1, sizeof *start_info);
     start_info->cpu = cpu_new(stack);
     start_info->start = start;

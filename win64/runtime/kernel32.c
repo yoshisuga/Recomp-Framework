@@ -818,6 +818,7 @@ void I_kernel32_dll_GetLogicalProcessorInformationEx(CPU *c) {
 // +12 RecursionCount, +16 OwningThread = guest thread id (so it follows the thread, not the fiber).
 // Uncontended enter/leave is one CAS; contended waits park in the kernel (host_wait_on_address).
 #include "host/wait.h"
+void cocoa_pump(int wait_ms);   // cocoa.c: on the main thread, handle UI events and queued UI work
 #define CS_LOCK 8
 #define CS_RECURSION 12
 #define CS_OWNER 16
@@ -837,6 +838,24 @@ static void cs_wait(_Atomic uint32_t *lock_word) {
         __builtin_arm_yield();
     }
     state = atomic_exchange_explicit(lock_word, CS_HELD_WITH_WAITERS, memory_order_acquire);
+    if (pthread_main_np()) {
+        // The main thread is the UI thread: game threads' window calls (GetClientRect, ShowCursor, the Vulkan
+        // surface's layer) run there and wait for it, so it runs them between 4 ms waits, as h_wait does (handles.c).
+        // Without this, a thread that holds the lock and makes such a call deadlocks with the main thread
+        // (Indiana Jones and the Great Circle's render thread, at startup).
+        uint64_t next_pump = host_uptime_ns() + 4000000;
+        while (state != CS_FREE) {
+            uint64_t now = host_uptime_ns();
+            if (now >= next_pump) {
+                cocoa_pump(0);
+                next_pump = host_uptime_ns() + 4000000;
+            } else {
+                host_wait_on_address_for(lock_word, CS_HELD_WITH_WAITERS, next_pump - now);
+            }
+            state = atomic_exchange_explicit(lock_word, CS_HELD_WITH_WAITERS, memory_order_acquire);
+        }
+        return;
+    }
     while (state != CS_FREE) {
         host_wait_on_address(lock_word, CS_HELD_WITH_WAITERS);
         state = atomic_exchange_explicit(lock_word, CS_HELD_WITH_WAITERS, memory_order_acquire);
@@ -879,6 +898,56 @@ void rt_cs_leave(CPU *c, uint64_t cs) {
         CS_HELD_WITH_WAITERS)
         host_wake_one((_Atomic uint32_t *)P32(cs + CS_LOCK));
 }
+// ---------------- WaitOnAddress / WakeByAddressSingle / WakeByAddressAll (api-ms-win-core-synch-l1-2-0) ----------------
+// WaitOnAddress(address, compareAddress, size 1/2/4/8, ms) sleeps while *address equals *compareAddress. The host
+// waits on the aligned 32-bit word holding the address (its 1, 2 or 8-byte value is checked whole before each
+// sleep), in slices of at most 50 ms: a wake that lands between that check and the sleep, on a value whose change
+// the word does not show, costs one slice at most. Windows allows a wait to return without a wake; callers loop.
+#define ADDRESS_WAIT_SLICE_NS 50000000ull
+static _Atomic uint32_t *address_word(uint64_t address) {
+    return (_Atomic uint32_t *)PTR(address & ~3ull);
+}
+static int address_differs(uint64_t address, uint64_t compare, uint64_t size) {
+    switch (size) {
+    case 1: return rd8(address) != rd8(compare);
+    case 2: return rd16(address) != rd16(compare);
+    case 4: return rd32(address) != rd32(compare);
+    default: return rd64(address) != rd64(compare);
+    }
+}
+void I_api_ms_win_core_synch_l1_2_0_dll_WaitOnAddress(CPU *c) {
+    uint64_t address = A0, compare = A1, size = A2;
+    uint32_t ms = (uint32_t)A3;
+    if (address_differs(address, compare, size)) {
+        RET(1);
+        return;
+    }
+    if (ms == 0) {
+        set_last_error(1460);   // ERROR_TIMEOUT
+        RET(0);
+        return;
+    }
+    uint64_t start = host_uptime_ns();
+    uint64_t wait_ns = ms == 0xffffffffu ? ADDRESS_WAIT_SLICE_NS : (uint64_t)ms * 1000000ull;
+    if (wait_ns > ADDRESS_WAIT_SLICE_NS)
+        wait_ns = ADDRESS_WAIT_SLICE_NS;
+    _Atomic uint32_t *word = address_word(address);
+    host_wait_on_address_for(word, atomic_load_explicit(word, memory_order_acquire), wait_ns);
+    if (ms != 0xffffffffu && !address_differs(address, compare, size) &&
+        host_uptime_ns() - start >= (uint64_t)ms * 1000000ull) {
+        set_last_error(1460);
+        RET(0);
+        return;
+    }
+    RET(1);
+}
+void I_api_ms_win_core_synch_l1_2_0_dll_WakeByAddressSingle(CPU *c) {
+    host_wake_one(address_word(A0));
+}
+void I_api_ms_win_core_synch_l1_2_0_dll_WakeByAddressAll(CPU *c) {
+    host_wake_all(address_word(A0));
+}
+
 void I_kernel32_dll_InitializeCriticalSection(CPU *c) {
     memset(PTR(A0), 0, CS_SIZE);
 }

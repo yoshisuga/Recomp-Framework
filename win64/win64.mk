@@ -93,8 +93,12 @@ LIVE_REGS_OPTS = $(if $(filter 1,$(RECOMP_LIVE_REGS)),--live-registers)
 # that works on memory no other thread touches meanwhile, such as a decompressor's inner loops; none by default
 PLAIN_MEMORY ?=
 PLAIN_MEMORY_OPTS = $(if $(PLAIN_MEMORY),--plain-memory $(PLAIN_MEMORY))
+# NOT_FUNCTIONS=file: addresses the translator's scans take for function starts that are not, one a line
+# (tools/translator/discovery.py, drop_not_functions); none by default
+NOT_FUNCTIONS ?=
+NOT_FUNCTIONS_OPTS = $(if $(NOT_FUNCTIONS),--not-functions $(NOT_FUNCTIONS))
 TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(IR_OPTS) \
-                 $(CARRY_FLAGS_OPTS) $(AVX_OPTS) $(LIVE_REGS_OPTS) $(PLAIN_MEMORY_OPTS)
+                 $(CARRY_FLAGS_OPTS) $(AVX_OPTS) $(LIVE_REGS_OPTS) $(PLAIN_MEMORY_OPTS) $(NOT_FUNCTIONS_OPTS)
 
 # ---- translation of the game executable ----
 gen:

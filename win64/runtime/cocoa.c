@@ -159,6 +159,15 @@ typedef struct {
     int fullscreen_y;
     int fullscreen_width;
     int fullscreen_height;
+    // The client rect as the UI thread last read it. GetClientRect from another thread answers from here: hopping to
+    // the UI thread deadlocks when the game's main thread (the UI thread) waits on a lock the caller holds (Indiana
+    // Jones and the Great Circle's render thread does, inside a critical section the main thread then enters).
+    pthread_mutex_t client_lock;
+    int client_known;
+    int client_x;
+    int client_y;
+    int client_width;
+    int client_height;
 } Window;
 
 // The client rect the guest sees, in guest pixels.
@@ -168,9 +177,18 @@ static void guest_client(Window *win, int *x, int *y, int *width, int *height) {
         *y = win->fullscreen_y;
         *width = win->fullscreen_width;
         *height = win->fullscreen_height;
-        return;
+    } else {
+        host_window_content(win->host, x, y, width, height);
     }
-    host_window_content(win->host, x, y, width, height);
+    if (host_is_ui_thread()) {
+        pthread_mutex_lock(&win->client_lock);
+        win->client_known = 1;
+        win->client_x = *x;
+        win->client_y = *y;
+        win->client_width = *width;
+        win->client_height = *height;
+        pthread_mutex_unlock(&win->client_lock);
+    }
 }
 
 static uint64_t client_size_param(Window *win) {
@@ -423,11 +441,14 @@ static void new_window_work(void *context) {   // main thread
     request->window->host = host_window_new(request->x, request->y, request->width, request->height, request->style,
                                             request->title, &window_events, request->window);
     layout(request->window, request->x, request->y, request->width, request->height);
+    int x, y, width, height;
+    guest_client(request->window, &x, &y, &width, &height);   // (the first copy other threads read)
 }
 
 void *cocoa_window_new(uint64_t hwnd, int x, int y, int width, int height, int titled, int resizable, int minimizable,
                        const char *title) {
     Window *win = calloc(1, sizeof *win);
+    pthread_mutex_init(&win->client_lock, NULL);
     win->hwnd = hwnd;
     win->titled = titled;
     NewWindow request = {
@@ -446,6 +467,7 @@ void *cocoa_window_new(uint64_t hwnd, int x, int y, int width, int height, int t
 void cocoa_window_free(void *window) {
     Window *win = window;
     host_window_free(win->host);
+    pthread_mutex_destroy(&win->client_lock);
     free(win);
 }
 
@@ -483,6 +505,8 @@ typedef struct {
 static void set_client_work(void *context) {   // main thread
     ClientRect *rect = context;
     layout(rect->window, rect->x, rect->y, rect->width, rect->height);
+    int x, y, width, height;
+    guest_client(rect->window, &x, &y, &width, &height);   // (refreshes the copy other threads read)
 }
 
 static void get_client_work(void *context) {   // main thread
@@ -496,6 +520,20 @@ void cocoa_window_set_client(void *window, int x, int y, int width, int height) 
 }
 
 void cocoa_window_get_client(void *window, int *x, int *y, int *width, int *height) {
+    Window *win = window;
+    if (!host_is_ui_thread()) {
+        pthread_mutex_lock(&win->client_lock);
+        int known = win->client_known;
+        if (known) {
+            *x = win->client_x;
+            *y = win->client_y;
+            *width = win->client_width;
+            *height = win->client_height;
+        }
+        pthread_mutex_unlock(&win->client_lock);
+        if (known)
+            return;
+    }
     ClientRect rect = { .window = window };
     host_run_on_ui_thread(get_client_work, &rect);
     *x = rect.x;

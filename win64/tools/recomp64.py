@@ -9,6 +9,8 @@ usage: recomp64.py IMAGE OUTDIR [options]
   --native FILE    guest functions replaced by native C: "address name" lines
   --patches FILE   guest instructions replaced by C: "address code" lines
   --plain-memory FILE  guest functions whose loads and stores go without x86's memory order: one address a line
+  --not-functions FILE  addresses the scans take for function starts that are not (branch targets inside a leaf
+                   function that cut it short): one address a line (translator/discovery.py, drop_not_functions)
   --probes FILE    C run before guest instructions, for debugging: "address code" lines
   --module NAME    IMAGE is a DLL: its tables register it as module NAME at startup
   --rebase HEX     load IMAGE at this base instead of its preferred one (DLLs: see MODULE_RULES in win64.mk)
@@ -296,6 +298,16 @@ def read_plain_memory(path):
             PLAIN_MEMORY.add(int(fields[0], 16))
 
 
+def read_addresses(path):
+    """One hex address a line; '#' starts a comment."""
+    addresses = set()
+    for line in open(path):
+        fields = line.split("#")[0].split()
+        if fields:
+            addresses.add(int(fields[0], 16))
+    return addresses
+
+
 def main():
     global TR, LIVE
     image, outdir = sys.argv[1], sys.argv[2]
@@ -312,7 +324,9 @@ def main():
     if option("--plain-memory"):
         read_plain_memory(option("--plain-memory"))
 
-    TR = Translator(image, int(rebase, 16) if rebase else None, v8_builtins=option("--v8-builtins"))
+    not_functions = read_addresses(option("--not-functions")) if option("--not-functions") else set()
+    TR = Translator(image, int(rebase, 16) if rebase else None, v8_builtins=option("--v8-builtins"),
+                    not_functions=not_functions)
     TR.use_ir = "--ir" in sys.argv
     TR.carry_flags = "--carry-flags" in sys.argv
     TR.use_avx = "--avx" in sys.argv

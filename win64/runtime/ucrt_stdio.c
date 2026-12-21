@@ -1426,10 +1426,22 @@ static char *host_path_of(uint64_t windows_path) {
         ucrt_set_errno(2);
     return host_path;
 }
+// The same for a UTF-16 path (the _w functions)
+static char *host_wpath_of(uint64_t windows_path) {
+    char *utf8 = w16_to_utf8(PTR(windows_path));
+    char *host_path = utf8 ? rt_host_path(utf8) : NULL;
+    free(utf8);
+    if (!host_path)
+        ucrt_set_errno(2);
+    return host_path;
+}
 // Runs `expr` on the host path of the guest path in A0 (`expr` names it host_path): 0 for success, -1 and errno.
-#define FS_CALL(expr)                                                                                                  \
+// PATH_OF is host_path_of, or host_wpath_of for the _w functions.
+#define FS_CALL(expr) FS_CALL_OF(host_path_of, expr)
+#define WFS_CALL(expr) FS_CALL_OF(host_wpath_of, expr)
+#define FS_CALL_OF(PATH_OF, expr)                                                                                      \
     do {                                                                                                               \
-        char *host_path = host_path_of(A0);                                                                            \
+        char *host_path = PATH_OF(A0);                                                                                 \
         if (!host_path) {                                                                                              \
             RET((uint32_t)-1);                                                                                         \
             return;                                                                                                    \
@@ -1455,6 +1467,32 @@ API(filesystem, _unlink) {
 API(filesystem, _chmod) {   // read-only flags aren't kept on the Mac
     FS_CALL(access(host_path, F_OK));
 }
+API(filesystem, _wmkdir) {
+    WFS_CALL(mkdir(host_path, 0755));
+}
+API(filesystem, _wrmdir) {
+    WFS_CALL(rmdir(host_path));
+}
+API(filesystem, _wremove) {
+    WFS_CALL(unlink(host_path));
+}
+API(filesystem, _wunlink) {
+    WFS_CALL(unlink(host_path));
+}
+API(filesystem, _wchmod) {
+    WFS_CALL(access(host_path, F_OK));
+}
+static void rename_paths(CPU *c, char *old_path, char *new_path) {
+    int result = old_path && new_path ? rename(old_path, new_path) : -1;
+    if (result && old_path && new_path)
+        ucrt_set_errno(ucrt_errno_from_host(errno));
+    free(old_path);
+    free(new_path);
+    RET((uint32_t)(result ? -1 : 0));
+}
+API(filesystem, _wrename) {
+    rename_paths(c, host_wpath_of(A0), host_wpath_of(A1));
+}
 API(filesystem, rename) {
     char *old_path = host_path_of(A0);
     char *new_path = host_path_of(A1);
@@ -1465,8 +1503,14 @@ API(filesystem, rename) {
     free(new_path);
     RET((uint32_t)(result ? -1 : 0));
 }
+static void access_path(CPU *c, char *host_path);
 API(filesystem, _access) {   // _access(path, mode): 0 exists, 2 write, 4 read, 6 both
-    char *host_path = host_path_of(A0);
+    access_path(c, host_path_of(A0));
+}
+API(filesystem, _waccess) {
+    access_path(c, host_wpath_of(A0));
+}
+static void access_path(CPU *c, char *host_path) {
     if (!host_path) {
         RET((uint32_t)-1);
         return;
@@ -1495,8 +1539,14 @@ static uint16_t ms_mode(const struct stat *st) {
 #define STAT32_MTIME 32
 #define STAT32_CTIME 40
 #define STAT32_STRUCT_SIZE 48
+static void stat64i32_path(CPU *c, char *host_path);
 API(filesystem, _stat64i32) {
-    char *host_path = host_path_of(A0);
+    stat64i32_path(c, host_path_of(A0));
+}
+API(filesystem, _wstat64i32) {
+    stat64i32_path(c, host_wpath_of(A0));
+}
+static void stat64i32_path(CPU *c, char *host_path) {
     struct stat st;
     if (!host_path || stat(host_path, &st)) {
         if (host_path)
@@ -1522,8 +1572,14 @@ API(filesystem, _stat64i32) {
 #define STAT64_MTIME 40
 #define STAT64_CTIME 48
 #define STAT64_STRUCT_SIZE 56
+static void stat64_path(CPU *c, char *host_path);
 API(filesystem, _stat64) {
-    char *host_path = host_path_of(A0);
+    stat64_path(c, host_path_of(A0));
+}
+API(filesystem, _wstat64) {
+    stat64_path(c, host_wpath_of(A0));
+}
+static void stat64_path(CPU *c, char *host_path) {
     struct stat st;
     if (!host_path || stat(host_path, &st)) {
         if (host_path)

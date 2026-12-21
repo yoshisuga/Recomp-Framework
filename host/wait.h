@@ -8,8 +8,15 @@
 // caller checks the word again.
 static inline void host_wait_on_address(_Atomic uint32_t *word, uint32_t expected);
 
+// As host_wait_on_address, giving up after about `ns` nanoseconds (a thread that must also do other work while it
+// waits: the main thread runs the UI queue between waits).
+static inline void host_wait_on_address_for(_Atomic uint32_t *word, uint32_t expected, uint64_t ns);
+
 // Wakes one thread sleeping on `word`, if any.
 static inline void host_wake_one(_Atomic uint32_t *word);
+
+// Wakes every thread sleeping on `word`.
+static inline void host_wake_all(_Atomic uint32_t *word);
 
 #if defined(HOST_SDL3)
 #include "host/sdl3/wait.h"
