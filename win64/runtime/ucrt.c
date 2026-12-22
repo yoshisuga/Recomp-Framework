@@ -239,8 +239,9 @@ API(runtime, _wassert) {
 }
 
 // ---------------- heap ----------------
+void *rt_aligned_alloc(size_t size, size_t alignment);   // kernel32.c: big blocks come zeroed
 API(heap, malloc) {
-    void *block = malloc(A0 ? A0 : 1);
+    void *block = A0 >= 0x7F000 ? calloc(1, A0) : malloc(A0 ? A0 : 1);   // (as rt_aligned_alloc)
     if (!block)
         t_errno = ENOMEM;
     RET(G(block));
@@ -271,11 +272,9 @@ API(heap, _msize) {
 // _aligned_malloc(size, alignment): alignment is a power of two; freed only with _aligned_free
 API(heap, _aligned_malloc) {
     size_t alignment = A1 < 16 ? 16 : A1;
-    void *block = NULL;
-    if (posix_memalign(&block, alignment, A0 ? A0 : 1)) {
+    void *block = rt_aligned_alloc(A0 ? A0 : 1, alignment);
+    if (!block)
         t_errno = ENOMEM;
-        block = NULL;
-    }
     RET(G(block));
 }
 API(heap, _aligned_free) {
@@ -285,10 +284,7 @@ API(heap, _aligned_realloc) {
     size_t alignment = A2 < 16 ? 16 : A2;
     size_t size = A1;
     if (!A0) {
-        void *block = NULL;
-        if (posix_memalign(&block, alignment, size ? size : 1))
-            block = NULL;
-        RET(G(block));
+        RET(G(rt_aligned_alloc(size ? size : 1, alignment)));
         return;
     }
     if (!size) {
@@ -296,8 +292,8 @@ API(heap, _aligned_realloc) {
         RET(0);
         return;
     }
-    void *block = NULL;
-    if (posix_memalign(&block, alignment, size)) {
+    void *block = rt_aligned_alloc(size, alignment);
+    if (!block) {
         t_errno = ENOMEM;
         RET(0);
         return;

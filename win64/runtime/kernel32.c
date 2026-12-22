@@ -287,7 +287,26 @@ static uint64_t *heap_block_header(void *block) {
     uint64_t *header = (uint64_t *)((char *)block - HEAP_HEADER_SIZE);
     return header[1] == HEAP_BLOCK_MAGIC ? header : NULL;
 }
+// Windows serves a big block from fresh pages, so it arrives zeroed whether or not the caller asked, and games come to
+// rely on it: Indiana Jones and the Great Circle never clears a 1.5 MB table of pointers, and crashed when malloc gave it
+// a used block. From this size on every new block is zeroed (the segment heap's limit; the older heap's is 1 MB).
+#define BIG_BLOCK 0x7F000
+void *rt_aligned_alloc(size_t size, size_t alignment) {
+    void *block = NULL;
+    if (size >= BIG_BLOCK) {   // calloc leaves fresh pages untouched, and aligns blocks of this size to a page
+        block = calloc(1, size);
+        if (!block || !((uintptr_t)block & (alignment - 1)))
+            return block;
+        free(block);
+    }
+    if (posix_memalign(&block, alignment, size))
+        return NULL;
+    if (size >= BIG_BLOCK)
+        memset(block, 0, size);
+    return block;
+}
 void *rt_heap_alloc(size_t size, int zero) {
+    zero |= size >= BIG_BLOCK;
     void *raw = zero ? calloc(1, size + HEAP_HEADER_SIZE) : malloc(size + HEAP_HEADER_SIZE);
     return raw ? heap_block_init(raw, size) : NULL;
 }
