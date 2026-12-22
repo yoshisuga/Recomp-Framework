@@ -1971,6 +1971,7 @@ void I_user32_dll_ShowOwnedPopups(CPU *c) {
 
 // ---------------- cursor ----------------
 static int cursor_count;
+static int cursor_trace_on(void);
 // with rt_game.win32_cursors: the game's last SetCursor was NULL, which hides the cursor as a negative ShowCursor count
 // does (SDL2's relative mouse mode hides it so)
 static int cursor_set_to_none;
@@ -1990,6 +1991,8 @@ static void apply_cursor(uint64_t hwnd) {
 }
 void I_user32_dll_SetCursor(CPU *c) {
     uint64_t prev = g_cursor;
+    if (A0 != prev && cursor_trace_on())
+        rt_log("[cursor] SetCursor(%llx) from %llx\n", (unsigned long long)A0, (unsigned long long)rd64(c->rsp));
     apply_cursor(A0);
     RET(prev);
 }
@@ -2018,6 +2021,8 @@ static void update_virtual_cursor(void) {
     if (want == virtual_cursor_on)
         return;
     virtual_cursor_on = want;
+    if (cursor_trace_on())
+        rt_log("[cursor] the Mac pointer is %s\n", want ? "held for the game" : "free");
     if (want) {
         int x = 0;
         int y = 0;
@@ -2138,6 +2143,7 @@ void I_user32_dll_SetCursorPos(CPU *c) {
         virtual_cursor_x = (int32_t)A0;
         virtual_cursor_y = (int32_t)A1;
     } else {
+        CURSOR_TRACE("the Mac pointer is moved to %d,%d\n", (int32_t)A0, (int32_t)A1);
         cocoa_set_cursor_pos((int32_t)A0, (int32_t)A1);
     }
     pthread_mutex_unlock(&virtual_cursor_lock);
@@ -2924,6 +2930,14 @@ static void input_items(char *script) {
                 cocoa_script_mouse_move(win->ns, dx / 10, dy / 10);
                 usleep(16000);
             }
+            continue;
+        }
+        if (!strncmp(what, "focus=", 6)) {   // focus=0 / focus=1: another app comes to the front / the game comes back
+            extern void cocoa_script_focus(void *cocoa_window, int focused);
+            Win *win = win_get(rt_last_surface_hwnd);
+            rt_log("[input] %s\n", what);
+            if (win && win->ns)
+                cocoa_script_focus(win->ns, atoi(what + 6) != 0);
             continue;
         }
         if (!strncmp(what, "shot=", 5)) {

@@ -119,11 +119,15 @@ void host_app_pixel_space(double *points_per_pixel, double *offset_x, double *of
 // ---------------- app ----------------
 
 static atomic_int app_is_active = 1;   // the Mac app is frontmost: mouse motion is the game's
+static void set_app_active(int active);
 static void app_activated(int active) {
     // RT_INPUT_SCRIPT (window.c): the game stays the active app, so scripted keys reach it while another app is in
     // front (a game ignores keys while it is in the background)
     if (!active && getenv("RT_INPUT_SCRIPT"))
         return;
+    set_app_active(active);
+}
+static void set_app_active(int active) {
     app_is_active = active;
     if (active) {
         win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0);
@@ -248,10 +252,13 @@ static void on_minimized(void *context, int minimized) {
         win_from_cocoa(win->hwnd, WM_SIZE, SIZE_RESTORED, client_size_param(win));
 }
 
+static void send_focus(Window *win, int focused);
 static void on_focus(void *context, int focused) {
     if (!focused && getenv("RT_INPUT_SCRIPT"))   // (as app_activated: a scripted game keeps its focus)
         return;
-    Window *win = context;
+    send_focus(context, focused);
+}
+static void send_focus(Window *win, int focused) {
     win_from_cocoa(win->hwnd, WM_ACTIVATE, (uint64_t)focused, 0);
     win_from_cocoa(win->hwnd, focused ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
 }
@@ -376,6 +383,15 @@ void cocoa_script_mouse_move(void *cocoa_window, double dx_points, double dy_poi
     HostMouseState mouse = { 0 };
     mouse.time_ns = host_uptime_ns();
     on_mouse_moved(cocoa_window, dx_points, dy_points, &mouse);
+}
+
+// RT_INPUT_SCRIPT's "focus=0/1" (window.c): Cmd-Tab away and back, in the order AppKit reports it
+void cocoa_script_focus(void *cocoa_window, int focused) {
+    if (focused)
+        set_app_active(1);
+    send_focus(cocoa_window, focused);
+    if (!focused)
+        set_app_active(0);
 }
 
 static void on_scroll(void *context, double dy, int precise, const HostMouseState *mouse) {
@@ -604,13 +620,24 @@ void cocoa_cursor_pos(int *x, int *y) {
     host_cursor_position(x, y);
 }
 
+// RT_INPUT_SCRIPT: the game runs behind whatever the user is doing, whose pointer it must leave alone
+static int pointer_is_the_users(void) {
+    static int scripted = -1;
+    if (scripted < 0)
+        scripted = getenv("RT_INPUT_SCRIPT") != NULL;
+    return scripted;
+}
+
 void cocoa_set_cursor_pos(int x, int y) {
+    if (pointer_is_the_users())
+        return;
     know_scale();
     host_cursor_move(x, y);
 }
 
 void cocoa_mouse_associate(int on) {
-    host_mouse_follow(on);
+    if (!pointer_is_the_users())
+        host_mouse_follow(on);
 }
 
 void cocoa_cursor_visible(int visible) {
