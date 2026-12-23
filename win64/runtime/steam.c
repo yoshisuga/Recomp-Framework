@@ -272,7 +272,8 @@ static uint64_t now_ms(void) {
 static int own_call(uint64_t handle) {   // a handle complete_call gave out
     return (handle >> 32) == 0x53544541u;
 }
-static uint64_t complete_call(int id, const void *data, int size) {
+// delay_ms: how long until the game hears of it (OFFLINE_DELAY_MS for a failure offline, 0 for work already done)
+static uint64_t complete_call(int id, const void *data, int size, uint64_t delay_ms) {
     pthread_mutex_lock(&steam_mutex);
     uint64_t handle = next_call++;
     CallResult *result = &results[result_count++ % 256];
@@ -281,7 +282,7 @@ static uint64_t complete_call(int id, const void *data, int size) {
     result->size = size;
     result->done = 0;
     memcpy(result->data, data, (size_t)size);
-    result->ready_ms = now_ms() + OFFLINE_DELAY_MS;
+    result->ready_ms = now_ms() + delay_ms;
     pthread_mutex_unlock(&steam_mutex);
     return handle;
 }
@@ -333,7 +334,7 @@ static void u_RequestEncryptedAppTicket(CPU *c, int iface, int slot) {
     if (logged++ < 3)
         rt_log("[steam] RequestEncryptedAppTicket -> offline failure%s\n",
                logged == 3 ? " (further requests not logged)" : "");
-    RET(complete_call(154, &eresult, 4));
+    RET(complete_call(154, &eresult, 4, OFFLINE_DELAY_MS));
 }
 // GetEncryptedAppTicket(ticket, cbMax, *pcbTicket) -> bool
 static void u_GetEncryptedAppTicket(CPU *c, int iface, int slot) {
@@ -1217,7 +1218,7 @@ static void rs_FileWriteAsync(CPU *c, int iface, int slot) {
     RS_NAME(RT_RS_WRITE, 0)
     if (LOCAL_STORAGE) {   // -> RemoteStorageFileWriteAsyncComplete_t (1331): EResult
         int32_t eresult = local_write(name, PTR(A2), (uint32_t)A3) ? 1 : 2;   // k_EResultOK / k_EResultFail
-        RET(complete_call(1331, &eresult, 4));
+        RET(complete_call(1331, &eresult, 4, 0));
         return;
     }
     NEED(FileWriteAsync)
@@ -1239,7 +1240,7 @@ static void rs_FileReadAsync(CPU *c, int iface, int slot) {
         memcpy(r + 8, &eresult, 4);
         memcpy(r + 12, &offset, 4);
         memcpy(r + 16, &got, 4);
-        uint64_t call = complete_call(1332, r, sizeof r);
+        uint64_t call = complete_call(1332, r, sizeof r, 0);
         if (call != handle) {   // another call came in between: the result names this one
             memcpy(r, &call, 8);
             pthread_mutex_lock(&steam_mutex);
