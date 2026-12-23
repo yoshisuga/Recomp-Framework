@@ -2120,6 +2120,21 @@ void I_user32_dll_ShowCursor(CPU *c) {
         cocoa_cursor_visible(visibility_change > 0);
     RET((uint32_t)count);
 }
+// For a game whose own ShowCursor calls don't come in pairs (its patches.txt calls this in their place): shown or hidden
+// outright, whatever the count was
+void rt_cursor_show_set(int visible) {
+    pthread_mutex_lock(&virtual_cursor_lock);
+    int before = cursor_count;
+    cursor_count = visible ? 0 : -1;
+    update_virtual_cursor();
+    pthread_mutex_unlock(&virtual_cursor_lock);
+    CURSOR_TRACE("shown = %d, the count was %d\n", visible, before);
+    static int logged;
+    if ((before > 0 || before < -1) && logged++ < 20)   // (0 and -1 are the two states)
+        rt_log("[cursor] the count was %d, set to %d\n", before, visible ? 0 : -1);
+    if ((before >= 0) != !!visible)   // (not under the lock: see ShowCursor)
+        cocoa_cursor_visible(visible);
+}
 void I_user32_dll_GetCursorPos(CPU *c) {
     int x = 0;
     int y = 0;
